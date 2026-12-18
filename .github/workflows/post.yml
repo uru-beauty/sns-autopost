@@ -1,0 +1,75 @@
+name: インスタ予約投稿
+
+on:
+  schedule:
+    # 本番の起動は「外の時報サービス（cron-job.org）」から。uru・aura とも 21:00。
+    # GitHubの定時起動は当てにならない（9/17は4時間遅れ、9/18は1回、9/21は10分おきにしても0回）ので、
+    # ここは予備。20:13〜翌2:13に1時間おき。21:00前に動いたら21:00まで待つ。一度出たら何もしない。
+    - cron: "13 2-8,11-17 * * *"   # 予備。11:13〜17:13 と 20:13〜翌2:13（日本時間）
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "テスト（投稿の直前で止める）"
+        type: boolean
+        default: true
+      target_date:
+        description: "テストで使う日付（YYYY-MM-DD。空なら今日）"
+        required: false
+
+permissions:
+  contents: write
+  issues: write   # 予約の残りが少ないときのお知らせ（stock.py）
+
+concurrency:
+  group: instagram-post   # 同時に2つ動いて二重投稿しないように
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 起動した時の版ではなく、動き始めた時の最新の main を使う。
+          # 順番待ちしていた回が古い posted.json で動き、先の回が出した分をもう一度出していた（2026-11-04 hw02）
+          ref: main
+      - name: 今日の分を投稿
+        env:
+          IG_TOKEN_AURA: ${{ secrets.IG_TOKEN_AURA }}
+          IG_USER_ID_AURA: ${{ secrets.IG_USER_ID_AURA }}
+          THREADS_TOKEN_AURA: ${{ secrets.THREADS_TOKEN_AURA }}
+          IG_TOKEN_URU: ${{ secrets.IG_TOKEN_URU }}
+          IG_USER_ID_URU: ${{ secrets.IG_USER_ID_URU }}
+          THREADS_TOKEN_URU: ${{ secrets.THREADS_TOKEN_URU }}
+          BASE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '0' }}
+          TARGET_DATE: ${{ inputs.target_date }}
+          WAIT_UNTIL: ${{ github.event_name == 'schedule' && '1' || '' }}   # 定時起動のときは、アカウントごとの時刻より前なら出さない
+        run: python3 post.py
+      - name: 投稿の記録を残す
+        if: always()   # 片方が失敗しても、出せた分の記録は必ず残す（二重投稿を防ぐ）
+        run: |
+          if ! git diff --quiet posted.json; then
+            git config user.name "autopost-bot"
+            git config user.email "actions@users.noreply.github.com"
+            cp posted.json "$RUNNER_TEMP/posted.mine.json"
+            # 先に別の回が記録を足していても、この回の記録を消さずに足す（衝突で記録が消えると二重投稿になる）
+            for i in 1 2 3 4 5; do
+              git fetch --quiet origin main
+              git reset --quiet --hard origin/main
+              python3 record.py "$RUNNER_TEMP/posted.mine.json"
+              git diff --quiet posted.json && exit 0
+              git add posted.json
+              git commit --quiet -m "投稿記録 $(TZ=Asia/Tokyo date +%F)"
+              git push --quiet origin HEAD:main && exit 0
+              sleep $((i * 5))
+            done
+            echo "::error::投稿の記録を残せませんでした。posted.json に手で足してください：$(cat "$RUNNER_TEMP/posted.mine.json" | tail -c 2000)"
+            exit 1
+          fi
+      - name: 予約の残りを確かめる（少なければメールで知らせる）
+        if: always()
+        continue-on-error: true   # お知らせの失敗で、投稿そのものを失敗扱いにしない
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 stock.py
